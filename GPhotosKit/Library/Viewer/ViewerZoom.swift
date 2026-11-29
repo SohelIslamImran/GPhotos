@@ -27,10 +27,13 @@ public final class ViewerZoom {
   private(set) var hidesPages = true
   /// How far the photo is pulled down, in points, on the way to closing.
   var pull: CGFloat = 0
+  private(set) var closingPull: CGFloat?
   /// Where the pulled photo is in the window, moved and shrunk with the finger.
   @ObservationIgnored var pulledFrame: CGRect?
 
-  @ObservationIgnored private var showing: (index: Int, identity: ThumbnailIdentity)?
+  @ObservationIgnored private var showing: (index: Int, identity: ThumbnailIdentity?)?
+  @ObservationIgnored private var privatePreview: ((Int) -> CGImage?)?
+  @ObservationIgnored private var transitionID = 0
   @ObservationIgnored private var screen: CGRect = .zero
   @ObservationIgnored private var isClosing = false
   @ObservationIgnored var dismiss: () -> Void = {}
@@ -47,13 +50,20 @@ public final class ViewerZoom {
 
   /// Before presenting: the photo starts on the tapped cell, which is left empty.
   func prepare(index: Int, identity: ThumbnailIdentity) {
+    privatePreview = nil
+    let image = ThumbnailPipeline.shared.placeholder(for: ThumbnailKey(identity: identity, bucket: .huge))
+    prepare(index: index, identity: identity, image: image)
+  }
+
+  private func prepare(index: Int, identity: ThumbnailIdentity?, image: CGImage?) {
+    transitionID &+= 1
     showing = (index, identity)
     isClosing = false
     progress = 0
     pull = 0
+    closingPull = nil
     pulledFrame = nil
     hidesPages = true
-    let image = ThumbnailPipeline.shared.placeholder(for: ThumbnailKey(identity: identity, bucket: .huge))
     flight = image.flatMap { image in proxy.windowFrame(of: index).map { Flight(frame: $0, image: image, opacity: 1) } }
   }
 
@@ -69,13 +79,33 @@ public final class ViewerZoom {
     #endif
   }
 
+  /// Uses previews owned by the authenticated screen and its own cell geometry.
+  func openPrivate(_ index: Int, preview: @escaping (Int) -> CGImage?, present: () -> Void) {
+    #if os(iOS)
+      privatePreview = preview
+      prepare(index: index, identity: nil, image: preview(index))
+      var transaction = Transaction()
+      transaction.disablesAnimations = true
+      withTransaction(transaction, present)
+    #else
+      withAnimation(.smooth, present)
+    #endif
+  }
+
+  func viewerShowsPrivate(index: Int) { showing = (index, nil) }
+
+  private func preview(for target: (index: Int, identity: ThumbnailIdentity?)) -> CGImage? {
+    if let identity = target.identity { return Self.uncroppedImage(for: identity) }
+    return privatePreview?(target.index)
+  }
+
   /// While the viewer is up: the photo it shows, which it closes into.
   func viewerShows(index: Int, identity: ThumbnailIdentity) { showing = (index, identity) }
 
   func refreshIdentity(in source: any PhotoGridDataSource) {
     guard let showing, showing.index < source.itemCount else { return }
     let identity = source.thumbnailIdentity(at: showing.index)
-    guard identity.id == showing.identity.id else { return }
+    guard identity.id == showing.identity?.id else { return }
     self.showing = (showing.index, identity)
   }
 
@@ -84,7 +114,11 @@ public final class ViewerZoom {
   /// rather than appearing at their end.
   func didAppear(in screen: CGRect, reduceMotion: Bool) {
     self.screen = screen
-    DispatchQueue.main.async { self.startOpening(reduceMotion: reduceMotion) }
+    let id = transitionID
+    DispatchQueue.main.async { [weak self] in
+      guard let self, id == transitionID else { return }
+      startOpening(reduceMotion: reduceMotion)
+    }
   }
 
   /// The area the pages fit their photo in moved (rotation, an iPad window resized).
@@ -101,7 +135,7 @@ public final class ViewerZoom {
       withAnimation(.easeOut(duration: 0.2)) { progress = 1 }
       return
     }
-    let preview = Self.uncroppedImage(for: showing.identity)
+    let preview = preview(for: showing)
     // A cropped cell can only stand in at its own frame.
     if let preview, flight == nil, let frame = proxy.windowFrame(of: showing.index) {
       flight = Flight(frame: frame, image: preview, opacity: 1)
@@ -110,11 +144,12 @@ public final class ViewerZoom {
       flight?.image = preview
     }
     if flight == nil || preview == nil { hidesPages = false }
+    let id = transitionID
     withAnimation(Self.opening, completionCriteria: .removed) {
       if let preview { flight?.frame = fitted(image: preview) } else { flight?.opacity = 0 }
       progress = 1
     } completion: { [weak self] in
-      guard let self, !self.isClosing else { return }
+      guard let self, id == self.transitionID, !self.isClosing else { return }
       self.hidesPages = false
       self.flight = nil
       self.proxy.hide(nil)
@@ -126,11 +161,13 @@ public final class ViewerZoom {
   func close(reduceMotion: Bool) {
     guard !isClosing else { return }
     isClosing = true
-    guard !reduceMotion, let showing, let image = Self.uncroppedImage(for: showing.identity) else {
+    closingPull = pull
+    let id = transitionID
+    guard !reduceMotion, let showing, let image = preview(for: showing) else {
       withAnimation(.easeOut(duration: 0.2)) {
         progress = 0
       } completion: { [weak self] in
-        self?.finish()
+        self?.finish(id: id)
       }
       return
     }
@@ -143,16 +180,25 @@ public final class ViewerZoom {
       if let target { flight?.frame = target } else { flight?.opacity = 0 }
       progress = 0
     } completion: { [weak self] in
-      self?.finish()
+      self?.finish(id: id)
     }
   }
 
-  private func finish() {
+  private func finish(id: Int) {
+    guard transitionID == id else { return }
     dismiss()
+    clear()
+  }
+
+  func clear() {
+    transitionID &+= 1
+    privatePreview = nil
     proxy.hide(nil)
     flight = nil
     showing = nil
+    progress = 0
     pull = 0
+    closingPull = nil
     pulledFrame = nil
     hidesPages = true
   }
@@ -313,7 +359,7 @@ private struct PhotoViewerPresentation: ViewModifier {
   }
 
   /// The viewer with the flying photo over it, in window coordinates.
-  private struct ZoomingViewer<Viewer: View>: View {
+  struct ZoomingViewer<Viewer: View>: View {
     let zoom: ViewerZoom
     let reduceMotion: Bool
     @ViewBuilder let viewer: Viewer

@@ -1059,6 +1059,26 @@ struct CloudLibraryLifecycleTests {
     #expect(smaller != .init(side: 128, attempt: 1, version: 0))
   }
 
+  #if os(iOS)
+    @Test("Locking cancels an in-flight private viewer transition")
+    func lockingClearsPrivateViewerTransition() async throws {
+      let zoom = ViewerZoom()
+      let cell = CGRect(x: 10, y: 100, width: 80, height: 80)
+      let preview = try image()
+      zoom.proxy.windowFrameProvider = { _, _ in cell }
+      zoom.openPrivate(0, preview: { _ in preview }, present: {})
+      #expect(zoom.flight?.frame == cell)
+      #expect(zoom.flight?.image === preview)
+      zoom.didAppear(in: CGRect(x: 0, y: 0, width: 400, height: 800), reduceMotion: false)
+      zoom.clear()
+      await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+      }
+      #expect(zoom.flight == nil)
+      #expect(zoom.progress == 0)
+    }
+  #endif
+
   @Test("Unlocking a photo refreshes its cached album cover")
   func unlockedAlbumCover() async throws {
     let store = try await syncedStore()

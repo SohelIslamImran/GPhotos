@@ -61,7 +61,7 @@ extension ViewerItem {
 /// Part of the viewer that fades with the zoom from the grid and as the photo is pulled
 /// down: the background goes first, the controls with the first few points of a pull.
 /// Only this reads the zoom's progress, so a pull redraws nothing else.
-private struct ZoomFade<Content: View>: View {
+struct ZoomFade<Content: View>: View {
   let zoom: ViewerZoom?
   var isBackground = false
   @ViewBuilder let content: Content
@@ -72,7 +72,7 @@ private struct ZoomFade<Content: View>: View {
 
   private var opacity: Double {
     guard let zoom else { return 1 }
-    let pulled = Double(max(0, zoom.pull))
+    let pulled = Double(max(0, zoom.closingPull ?? zoom.pull))
     return zoom.progress * max(0, 1 - pulled / (isBackground ? 260 : 40))
   }
 }
@@ -635,16 +635,15 @@ public struct MediaViewer: View {
   // MARK: Chrome
 
   private func header(_ item: ViewerItem?) -> some View {
-    HStack {
+    ViewerHeader {
       circleButton("chevron.backward", label: "Back", action: close)
-        .frame(minWidth: 72, alignment: .leading)
-      Spacer()
+    } title: {
       #if os(iOS)
         ScrubTitle(link: filmstrip, source: source, item: item) { ViewerTitle(item: $0, subtitle: subtitle(for:date:)) }
       #else
         ViewerTitle(item: item, subtitle: subtitle(for:date:))
       #endif
-      Spacer()
+    } trailing: {
       HStack(spacing: 8) {
         if isBusy {
           ProgressView().frame(width: 32, height: 32)
@@ -664,13 +663,7 @@ public struct MediaViewer: View {
           #endif
         }
       }
-      .frame(minWidth: 72, alignment: .trailing)
     }
-    .padding(.horizontal, 20)
-    #if os(macOS)
-      // Clear of the window's toolbar above it.
-      .padding(.top, 16)
-    #endif
   }
 
   private func subtitle(for item: ViewerItem, date: Date) -> String {
@@ -1093,14 +1086,43 @@ private struct ViewerTitle: View {
 
   var body: some View {
     if let item, let date = item.date {
-      VStack(spacing: 0) {
-        Text(date, format: .dateTime.day().month().year()).font(.headline)
-        Text(subtitle(item, date)).font(.caption).foregroundStyle(.secondary)
-      }
-      .padding(.horizontal, 14)
-      .padding(.vertical, 6)
-      .glassEffect()
+      ViewerDateBadge(date: date, subtitle: subtitle(item, date))
     }
+  }
+}
+
+struct ViewerHeader<Leading: View, Title: View, Trailing: View>: View {
+  @ViewBuilder let leading: Leading
+  @ViewBuilder let title: Title
+  @ViewBuilder let trailing: Trailing
+
+  var body: some View {
+    HStack {
+      leading.frame(minWidth: 72, alignment: .leading)
+      Spacer()
+      title
+      Spacer()
+      trailing.frame(minWidth: 72, alignment: .trailing)
+    }
+    .padding(.horizontal, 20)
+    #if os(macOS)
+      .padding(.top, 16)
+    #endif
+  }
+}
+
+struct ViewerDateBadge: View {
+  let date: Date
+  let subtitle: String
+
+  var body: some View {
+    VStack(spacing: 0) {
+      Text(date, format: .dateTime.day().month().year()).font(.headline)
+      Text(subtitle).font(.caption).foregroundStyle(.secondary)
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 6)
+    .glassEffect()
   }
 }
 
