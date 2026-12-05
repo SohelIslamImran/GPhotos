@@ -439,6 +439,66 @@ struct CloudLibraryLifecycleTests {
     #expect(controls.player == nil)
   }
 
+  @Test func moveOutWaitsForAnUnlockedDeltaBeforePublishingTheItem() async throws {
+    let email = "\(UUID())@example.com"
+    defer { LockedItems.forget(accountEmail: email) }
+    let store = makeStore(email: email)
+    let key = "moved-out"
+    try await store.apply(try update(Page.page(items: [.init(key: key, locked: true)])), syncToken: "S1")
+    try await store.markInitialSyncDone()
+    let fetcher = CloudLibrarySyncTests.FakeFetcher()
+    await fetcher.set(states: [
+      "S1": Page.page(sync: "S2"),
+      "S2": Page.page(sync: "S3", items: [.init(key: key)]),
+    ])
+    let library = makeLibrary(store: store, email: email, fetcher: fetcher)
+    #expect(try await store.summaries(.library).isEmpty)
+    #expect(await library.reconcileLockedFolder(mediaKey: key))
+    #expect(try await store.summaries(.library).map(\.mediaKey) == [key])
+    #expect(try await store.lockedSummaries().isEmpty)
+    #expect(await fetcher.calls == ["state:S1", "state:S2"])
+    await library.retire()
+  }
+
+  @Test func moveOutRecoversAReplacementMissingFromTheDelta() async throws {
+    let email = "\(UUID())@example.com"
+    defer { LockedItems.forget(accountEmail: email) }
+    let store = makeStore(email: email)
+    let oldKey = "locked-item"
+    try await store.apply(try update(Page.page(items: [.init(key: oldKey, locked: true), .init(key: "existing")])), syncToken: "S1")
+    try await store.markInitialSyncDone()
+    let fetcher = CloudLibrarySyncTests.FakeFetcher()
+    await fetcher.set(states: [
+      "S1": Page.page(sync: "S2", deleted: [oldKey]),
+      "": Page.page(sync: "S3", items: [.init(key: "restored", takenMs: 1_600_000_000_000, dedup: "match")]),
+    ])
+    let library = makeLibrary(store: store, email: email, fetcher: fetcher)
+    #expect(await library.reconcileLockedFolder(mediaKey: oldKey, dedupKey: "match"))
+    let rows = try await store.summaries(.library)
+    #expect(Set(rows.map(\.mediaKey)) == ["existing", "restored"])
+    #expect(rows.first(where: { $0.mediaKey == "restored" })?.takenAt == Date(timeIntervalSince1970: 1_600_000_000))
+    #expect(try await store.lockedSummaries().isEmpty)
+    await library.retire()
+  }
+
+  @Test func playbackRotationRefitsWithoutReplacingThePlayer() {
+    let controls = VideoPlayback()
+    let player = AVPlayer()
+    controls.attach(player)
+    let size = CGSize(width: 1080, height: 1920)
+    for turns in [1, 2, 3, 0] {
+      controls.setOrientation(turns)
+      #expect(controls.quarterTurns == turns)
+      #expect(controls.player === player)
+      let expected = turns.isMultiple(of: 2) ? size : CGSize(width: 1920, height: 1080)
+      #expect(PlaybackOrientation.size(size, quarterTurns: controls.quarterTurns) == expected)
+    }
+    controls.setOrientation(1)
+    controls.attach(AVPlayer())
+    #expect(controls.quarterTurns == 0)
+    controls.attach(nil)
+  }
+
   @Test("Viewer positions use the Google ID map beyond the old search window and after a delete")
   func remoteViewerLooksUpMovedAndDeletedItems() async throws {
     let store = makeStore()
@@ -998,6 +1058,26 @@ struct CloudLibraryLifecycleTests {
     #expect(smaller != .init(side: 256, attempt: 0, version: 0))
     #expect(smaller != .init(side: 128, attempt: 1, version: 0))
   }
+
+  #if os(iOS)
+    @Test("Locking cancels an in-flight private viewer transition")
+    func lockingClearsPrivateViewerTransition() async throws {
+      let zoom = ViewerZoom()
+      let cell = CGRect(x: 10, y: 100, width: 80, height: 80)
+      let preview = try image()
+      zoom.proxy.windowFrameProvider = { _, _ in cell }
+      zoom.openPrivate(0, preview: { _ in preview }, present: {})
+      #expect(zoom.flight?.frame == cell)
+      #expect(zoom.flight?.image === preview)
+      zoom.didAppear(in: CGRect(x: 0, y: 0, width: 400, height: 800), reduceMotion: false)
+      zoom.clear()
+      await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+      }
+      #expect(zoom.flight == nil)
+      #expect(zoom.progress == 0)
+    }
+  #endif
 
   @Test("Unlocking a photo refreshes its cached album cover")
   func unlockedAlbumCover() async throws {

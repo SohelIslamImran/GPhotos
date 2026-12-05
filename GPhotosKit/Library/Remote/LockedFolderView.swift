@@ -1,6 +1,7 @@
 import AVFoundation
 import LocalAuthentication
 import SwiftUI
+import WebKit
 
 /// The account's Google Photos Locked Folder behind Face ID, Touch ID or the
 /// device passcode as Hidden is. It locks again when the app goes to the background, the
@@ -17,6 +18,10 @@ struct LockedFolderView: View {
   @State private var opened: Int?
   @State private var promptedOnOpen = false
   @State private var showsWebManagement = false
+  @State private var moveOutMediaKey: String?
+  @State private var refreshAfterWebManagement = true
+  @State private var browserRefresh: (library: CloudLibrary, mediaKey: String?)?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.scenePhase) private var scenePhase
 
   private var session: LockedFolderSession? { access.session }
@@ -25,36 +30,71 @@ struct LockedFolderView: View {
     Group {
       if let session {
         LockedFolderGrid(session: session, opened: $opened)
+          .accessibilityHidden(opened != nil)
+          .allowsHitTesting(opened == nil)
       } else {
         locked
       }
     }
     .navigationTitle("Locked Folder")
     .toolbar {
-      if session != nil, opened == nil, library.supportsLockedFolderWeb {
+      if session != nil, library.supportsLockedFolderWeb {
         ToolbarItem {
-          Button("Manage in Google Photos", systemImage: "arrow.up.right.square") { showsWebManagement = true }
+          Menu {
+            Button("Move Out of Locked Folder", systemImage: "lock.open") { openWebManagement(nil) }
+            Button("Rescan Google Photos", systemImage: "arrow.clockwise") { library.rescanLibrary() }
+              .disabled(library.isSyncing)
+          } label: {
+            Label("Locked Folder Actions", systemImage: "ellipsis.circle")
+          }
         }
       }
     }
-    .sheet(isPresented: $showsWebManagement, onDismiss: { library.refresh(force: true) }) {
-      GooglePhotosWebSheet(library: library, mode: .manage) {}
-    }
-    .overlay {
-      if let session, let opened {
-        LockedFolderViewer(session: session, index: opened) { self.opened = nil }
+    .sheet(
+      isPresented: $showsWebManagement,
+      onDismiss: {
+        moveOutMediaKey = nil
+        if refreshAfterWebManagement, browserRefresh == nil {
+          Task { await library.reconcileLockedFolder() }
+        }
+      }
+    ) {
+      if let session {
+        GooglePhotosWebSheet(
+          library: library, mode: .manage, moveOutMediaKey: moveOutMediaKey, lockedSession: session,
+          onMoveOutConfirmed: { refreshAfterWebManagement = false },
+          onOpenBrowser: { browserRefresh = (library, moveOutMediaKey) }
+        ) { _ in }
       }
     }
+    #if os(iOS)
+      .background {
+        OverFullScreen(
+          key: viewerKey,
+          onDismiss: {
+            if moveOutMediaKey != nil, session != nil { showsWebManagement = true }
+          }
+        ) {
+          viewer
+        }
+      }
+    #else
+      .overlay { viewer.transition(.opacity) }
+    #endif
     .overlay {
       if session != nil, covers { cover }
     }
-    #if os(iOS)
-      .toolbar(opened != nil ? .hidden : .automatic, for: .navigationBar, .tabBar)
-    #endif
     .onChange(of: scenePhase) { _, phase in
       if phase == .background { lock() }
+      if phase == .active, let pending = browserRefresh {
+        browserRefresh = nil
+        if pending.library === library {
+          Task { await library.reconcileLockedFolder(mediaKey: pending.mediaKey) }
+        }
+      }
       #if os(iOS)
         // Covered (the app switcher, Control Center), nothing plays on behind it.
+        session?.isCovered = phase != .active
         if phase != .active { session?.pauseVideo() }
       #endif
     }
@@ -85,6 +125,36 @@ struct LockedFolderView: View {
       }
     #endif
     .onDisappear { lock() }
+  }
+
+  #if os(iOS)
+    private var viewerKey: ViewerPresentationKey? {
+      guard opened != nil, let session else { return nil }
+      return ViewerPresentationKey(
+        source: ObjectIdentifier(session), zoom: ObjectIdentifier(session.zoom), reduceMotion: reduceMotion)
+    }
+  #endif
+
+  @ViewBuilder private var viewer: some View {
+    if let session, let opened {
+      #if os(iOS)
+        ZoomingViewer(zoom: session.zoom, reduceMotion: reduceMotion) {
+          lockedViewer(session, opened: opened)
+        }
+        .accessibilityHidden(session.isCovered || session.isClosed)
+        .overlay {
+          if session.isCovered || session.isClosed { cover }
+        }
+      #else
+        lockedViewer(session, opened: opened)
+      #endif
+    }
+  }
+
+  private func lockedViewer(_ session: LockedFolderSession, opened: Int) -> some View {
+    LockedFolderViewer(session: session, index: opened, onMoveOut: library.supportsLockedFolderWeb ? openWebManagement : nil) {
+      self.opened = nil
+    }
   }
 
   /// In the app switcher (iPhone), the screen shows a cover instead of the photos.
@@ -125,8 +195,25 @@ struct LockedFolderView: View {
       .ignoresSafeArea()
   }
 
+  private func openWebManagement(_ mediaKey: String?) {
+    guard session != nil else { return }
+    moveOutMediaKey = mediaKey
+    refreshAfterWebManagement = true
+    session?.stopVideo()
+    #if os(iOS)
+      if opened != nil {
+        session?.zoom.clear()
+        opened = nil
+        return
+      }
+    #endif
+    opened = nil
+    showsWebManagement = true
+  }
+
   private func lock() {
     showsWebManagement = false
+    moveOutMediaKey = nil
     opened = nil
     access.lock()
   }
@@ -199,6 +286,7 @@ final class LockedFolderSession {
   private(set) var isLoaded = false
   private(set) var loadFailed = false
   private(set) var isClosed = false
+  var isCovered = false
   /// The video playing, or paused, and the item it belongs to.
   private(set) var player: AVPlayer?
   private(set) var playingKey: String?
@@ -207,6 +295,13 @@ final class LockedFolderSession {
   /// A photo is open: the list stays as it is until it's closed.
   @ObservationIgnored var isHeld = false
   let playback = VideoPlayback()
+  let zoom = ViewerZoom()
+  var hiddenGridIndex: Int?
+  @ObservationIgnored var gridFrames: [String: CGRect] = [:]
+  @ObservationIgnored var gridViewport: CGRect = .zero
+  @ObservationIgnored var gridSide = 0
+  @ObservationIgnored var viewerSides: [String: Int] = [:]
+  @ObservationIgnored var reauthenticatedPage: WebPage?
   /// Images that came back, and requests Google refused or that failed.
   private(set) var loadedImages = 0
   private(set) var failedImages = 0
@@ -252,6 +347,25 @@ final class LockedFolderSession {
 
   /// Google sent nothing for any item it was asked for.
   var isRefused: Bool { failedImages >= 3 && loadedImages == 0 }
+
+  /// Frames and previews stay inside the authenticated visit.
+  func transitionPreview(at index: Int) -> CGImage? {
+    guard !isClosed, items.indices.contains(index) else { return nil }
+    let item = items[index]
+    return viewerSides[item.mediaKey].flatMap { cachedImage(item, side: $0, crop: false) }
+      ?? cachedImage(item, side: gridSide, crop: false)
+  }
+
+  var hiddenGridItem: String? {
+    hiddenGridIndex.flatMap { items.indices.contains($0) ? items[$0].mediaKey : nil }
+  }
+
+  func gridFrame(at index: Int) -> CGRect? {
+    guard !isClosed, items.indices.contains(index),
+      let frame = gridFrames[items[index].mediaKey], frame.intersects(gridViewport)
+    else { return nil }
+    return frame
+  }
 
   func cachedImage(_ item: RemoteItemSummary, side: Int, crop: Bool) -> CGImage? {
     images.object(forKey: Self.key(item, side: side, crop: crop))?.image
@@ -311,10 +425,7 @@ final class LockedFolderSession {
     starting?.cancel()
     starting = nil
     startingKey = nil
-    guard let player else { return }
-    player.pause()
-    playback.attach(nil)
-    playback.attach(player)
+    playback.pause()
   }
 
   func stopVideo() {
@@ -335,7 +446,13 @@ final class LockedFolderSession {
   func close() {
     isClosed = true
     load?.cancel()
+    reauthenticatedPage?.stopLoading()
+    reauthenticatedPage = nil
     stopVideo()
+    zoom.clear()
+    zoom.dismiss = {}
+    gridFrames.removeAll()
+    viewerSides.removeAll()
     images.removeAllObjects()
     items = []
   }
@@ -353,7 +470,8 @@ private struct LockedFolderGrid: View {
   var body: some View {
     GeometryReader { proxy in
       let columns = Self.columnCount(for: proxy.size.width)
-      let side = (proxy.size.width - CGFloat(columns - 1) * Self.spacing) / CGFloat(columns)
+      let cellWidth = (proxy.size.width - CGFloat(columns - 1) * Self.spacing) / CGFloat(columns)
+      let side = Self.requestSide(cellWidth * displayScale)
       ScrollView {
         LazyVGrid(
           columns: Array(repeating: GridItem(.flexible(), spacing: Self.spacing), count: columns), spacing: Self.spacing
@@ -363,14 +481,37 @@ private struct LockedFolderGrid: View {
               // The list may have changed under the tap.
               guard let current = session.items.firstIndex(where: { $0.mediaKey == item.mediaKey }) else { return }
               session.isHeld = true
-              opened = current
+              session.zoom.openPrivate(current, preview: { [weak session = session] in session?.transitionPreview(at: $0) }) {
+                opened = current
+              }
             } label: {
-              LockedFolderCell(session: session, item: item, side: Self.requestSide(side * displayScale))
+              LockedFolderCell(session: session, item: item, side: side)
+                .opacity(session.hiddenGridItem == item.mediaKey ? 0 : 1)
             }
             .buttonStyle(.plain)
+            #if os(iOS)
+              .onGeometryChange(for: CGRect.self) {
+                $0.frame(in: .global)
+              } action: { frame in
+                session.gridFrames[item.mediaKey] = frame
+              }
+              .onDisappear { session.gridFrames.removeValue(forKey: item.mediaKey) }
+            #endif
           }
         }
       }
+      .onChange(of: side, initial: true) { _, width in session.gridSide = width }
+      #if os(iOS)
+        .onGeometryChange(for: CGRect.self) {
+          $0.frame(in: .global)
+        } action: { frame in
+          session.gridViewport = frame
+        }
+        .onAppear {
+          session.zoom.proxy.windowFrameProvider = { [weak session = session] index, _ in session?.gridFrame(at: index) }
+          session.zoom.proxy.hider = { [weak session = session] index in session?.hiddenGridIndex = index }
+        }
+      #endif
     }
     .overlay {
       if session.isLoaded, session.items.isEmpty, isFinding {
@@ -487,7 +628,7 @@ struct LockedFolderCell: View {
       .task(id: Request(side: side, attempt: session.attempt, version: item.contentVersion)) {
         failed = false
         if imageVersion != item.contentVersion { image = nil }
-        let updated = await session.image(item, side: side, crop: true)
+        let updated = await session.image(item, side: side, crop: false)
         guard !Task.isCancelled, !session.isClosed else { return }
         if let updated {
           image = updated
@@ -498,22 +639,33 @@ struct LockedFolderCell: View {
   }
 }
 
-/// The Locked Folder's own viewer: the photo fitted to the screen with native zoom, paged
-/// by swiping (iPhone) or the arrow keys (Mac). It has no Info, Share or other actions.
+/// Uses the Library's pager while keeping Locked Folder images in the unlocked session.
 struct LockedFolderViewer: View {
   let session: LockedFolderSession
+  let onMoveOut: ((String) -> Void)?
   let onClose: () -> Void
-  @State private var index: Int
+  @State private var index: Int?
   @State private var chromeHidden = false
+  @State private var moveOutKey: String?
   #if os(macOS)
     @FocusState private var isFocused: Bool
   #endif
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorScheme) private var colorScheme
 
-  init(session: LockedFolderSession, index: Int, onClose: @escaping () -> Void) {
+  init(session: LockedFolderSession, index: Int, onMoveOut: ((String) -> Void)?, onClose: @escaping () -> Void) {
     self.session = session
+    self.onMoveOut = onMoveOut
     self.onClose = onClose
     _index = State(initialValue: index)
+  }
+
+  private var zoom: ViewerZoom? {
+    #if os(iOS)
+      session.zoom
+    #else
+      nil
+    #endif
   }
 
   static func label(for item: RemoteItemSummary) -> String {
@@ -523,32 +675,42 @@ struct LockedFolderViewer: View {
 
   var body: some View {
     GeometryReader { proxy in
-      pages(size: proxy.size)
+      PagedViewer(count: session.items.count, index: $index, pageID: pageID) { offset in
+        page(offset, size: proxy.size)
+      }
+      .opacity(zoom.map { $0.hidesPages ? 0 : $0.progress } ?? 1)
+      .environment(\.viewerZoom, zoom)
     }
-    .background(chromeHidden ? Color.black : Color.clear)
-    .background(.background)
-    .ignoresSafeArea()
+    .background {
+      ZoomFade(zoom: zoom, isBackground: true) {
+        Rectangle().fill(chromeHidden ? AnyShapeStyle(.black) : AnyShapeStyle(.background))
+      }
+    }
+    #if os(iOS)
+      .ignoresSafeArea()
+    #endif
     .overlay(alignment: .top) {
-      if !chromeHidden { header }
+      if !chromeHidden {
+        ZoomFade(zoom: zoom) { header }
+      }
     }
     .overlay(alignment: .bottom) {
       if !chromeHidden, session.player != nil {
-        VideoControls(playback: session.playback)
-          .frame(maxWidth: 520)
-          .padding(.horizontal, 26)
-          .padding(.bottom, 40)
+        ZoomFade(zoom: zoom) {
+          VideoControls(playback: session.playback)
+            .frame(maxWidth: 520)
+            .padding(.horizontal, 26)
+            #if os(macOS)
+              .padding(.bottom, 12)
+            #endif
+        }
       }
     }
+    .environment(\.colorScheme, chromeHidden ? .dark : colorScheme)
+    #if os(iOS)
+      .onAppear { session.zoom.dismiss = onClose }
+    #endif
     #if os(macOS)
-      .overlay {
-        HStack {
-          stepButton(-1, symbol: "chevron.left", label: "Previous")
-          Spacer()
-          stepButton(1, symbol: "chevron.right", label: "Next")
-        }
-        .padding()
-        .opacity(chromeHidden ? 0 : 1)
-      }
       .focusable()
       .focusEffectDisabled()
       .focused($isFocused)
@@ -561,92 +723,80 @@ struct LockedFolderViewer: View {
         step(1)
         return .handled
       }
-      .onKeyPress(.escape) {
-        onClose()
-        return .handled
-      }
     #endif
-    .onChange(of: session.items.count) { _, count in
-      if count == 0 { onClose() } else if index >= count { index = count - 1 }
+    .onChange(of: index) { _, index in
+      session.stopVideo()
+      if let index { zoom?.viewerShowsPrivate(index: index) }
+      zoom?.pull = 0
+    }
+    .onDisappear { session.stopVideo() }
+    .confirmationDialog(
+      "Move 1 Item Out of Locked Folder?",
+      isPresented: Binding(get: { moveOutKey != nil }, set: { if !$0 { moveOutKey = nil } }),
+      titleVisibility: .visible, presenting: moveOutKey
+    ) { key in
+      Button("Move Out") { onMoveOut?(key) }
+    } message: { _ in
+      Text("The item will be visible in your Google Photos library again.")
     }
   }
 
-  @ViewBuilder private func pages(size: CGSize) -> some View {
-    #if os(iOS)
-      TabView(selection: $index) {
-        ForEach(Array(session.items.enumerated()), id: \.element.id) { offset, item in
-          LockedFolderPage(
-            session: session, item: item, isCurrent: offset == index, size: size, onTap: toggleChrome, onDismiss: onClose
-          )
-          .tag(offset)
-        }
-      }
-      .tabViewStyle(.page(indexDisplayMode: .never))
-    #else
-      if session.items.indices.contains(index) {
-        LockedFolderPage(
-          session: session, item: session.items[index], isCurrent: true, size: size, onTap: toggleChrome, onDismiss: onClose
-        )
-        .id(session.items[index].id)
-      }
-    #endif
+  private func pageID(_ index: Int) -> String {
+    session.items.indices.contains(index) ? session.items[index].mediaKey : ""
+  }
+
+  @ViewBuilder private func page(_ offset: Int, size: CGSize) -> some View {
+    if session.items.indices.contains(offset) {
+      let item = session.items[offset]
+      LockedFolderPage(
+        session: session, item: item, isCurrent: offset == index, size: size, onTap: toggleChrome, onDismiss: close
+      )
+      #if os(macOS)
+        .padding(.top, chromeHidden ? 0 : 60)
+        .padding(.bottom, !chromeHidden && item.kind == .video ? 70 : 8)
+      #endif
+      .id(item.mediaKey)
+    }
   }
 
   private var header: some View {
-    HStack {
-      Button(action: onClose) {
-        Label("Close", systemImage: "xmark")
+    ViewerHeader {
+      headerButton("chevron.backward", label: "Back", action: close)
+        .keyboardShortcut(.cancelAction)
+    } title: {
+      if let index, session.items.indices.contains(index) {
+        let date = session.items[index].takenAt
+        ViewerDateBadge(date: date, subtitle: date.formatted(.dateTime.hour().minute()))
       }
-      .labelStyle(.iconOnly)
-      .buttonStyle(.glass)
-      .buttonBorderShape(.circle)
-      #if os(iOS)
-        .controlSize(.large)
-      #endif
-      .keyboardShortcut(.cancelAction)
-      Spacer()
-      if session.items.indices.contains(index) {
-        VStack(spacing: 0) {
-          Text(session.items[index].takenAt.formatted(date: .abbreviated, time: .omitted)).font(.headline)
-          Text(session.items[index].takenAt.formatted(date: .omitted, time: .shortened))
-            .font(.caption)
-            .foregroundStyle(.secondary)
+    } trailing: {
+      if onMoveOut != nil, let index, session.items.indices.contains(index) {
+        headerButton("lock.open", label: "Move Out of Locked Folder") {
+          moveOutKey = session.items[index].mediaKey
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .glassEffect()
       }
-      Spacer()
-      // Balances the close button, so the date stays centred.
-      Color.clear.frame(width: 44, height: 44)
     }
-    .padding(.horizontal)
-    #if os(iOS)
-      .padding(.top, 8)
-    #else
-      .padding(.top, 60)
-    #endif
   }
 
-  #if os(macOS)
-    private func stepButton(_ offset: Int, symbol: String, label: LocalizedStringKey) -> some View {
-      Button {
-        step(offset)
-      } label: {
-        Label(label, systemImage: symbol)
-      }
-      .labelStyle(.iconOnly)
-      .buttonStyle(.glass)
-      .buttonBorderShape(.circle)
-      .controlSize(.large)
-      .disabled(!session.items.indices.contains(index + offset))
+  private func headerButton(_ symbol: String, label: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol).font(.title3).frame(width: 36, height: 36)
     }
-  #endif
+    .buttonStyle(.glass)
+    .buttonBorderShape(.circle)
+    .accessibilityLabel(Text(label))
+  }
 
   private func step(_ offset: Int) {
-    let next = index + offset
-    guard session.items.indices.contains(next) else { return }
-    index = next
+    guard let index, session.items.indices.contains(index + offset) else { return }
+    self.index = index + offset
+  }
+
+  private func close() {
+    if let zoom {
+      zoom.close(reduceMotion: reduceMotion)
+    } else {
+      withAnimation(reduceMotion ? nil : .smooth) { onClose() }
+    }
   }
 
   private func toggleChrome() {
@@ -678,7 +828,9 @@ private struct LockedFolderPage: View {
 
   var body: some View {
     ZStack {
-      ZoomableImage(image: image, pixelSize: pixelSize, onTap: onTap, onDismiss: onDismiss, player: player)
+      ZoomableImage(
+        image: image, pixelSize: pixelSize, onTap: onTap, onDismiss: onDismiss, player: player,
+        quarterTurns: session.playback.quarterTurns)
       if isCurrent, session.startingKey == item.mediaKey {
         ViewerLoadingIndicator(isLoading: true)
       } else if image == nil, player == nil {
@@ -710,28 +862,19 @@ private struct LockedFolderPage: View {
     .task(id: isCurrent) {
       // The grid's thumbnail first, soft, while the screen-sized photo loads.
       if image == nil {
-        image = session.cachedImage(item, side: side, crop: false) ?? gridImage
+        image = session.cachedImage(item, side: side, crop: false) ?? session.cachedImage(item, side: session.gridSide, crop: false)
       }
       guard isCurrent else { return }
       isLoadingFull = true
       defer { isLoadingFull = false }
       if let full = await session.image(item, side: side, crop: false) {
+        session.viewerSides[item.mediaKey] = side
         image = full
       } else if image == nil, !Task.isCancelled {
         failed = true
       }
     }
-    .onChange(of: isCurrent) { _, current in
-      if !current { session.stopVideo() }
-    }
-    .onDisappear {
-      if isCurrent { session.stopVideo() }
-      image = nil
-    }
+    .onDisappear { image = nil }
   }
 
-  /// Any square thumbnail the grid decoded for this item.
-  private var gridImage: CGImage? {
-    stride(from: 1024, through: 128, by: -128).lazy.compactMap { session.cachedImage(item, side: $0, crop: true) }.first
-  }
 }
