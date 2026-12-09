@@ -33,11 +33,15 @@ jobs:
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen generate
           for script in scripts/*.sh; do bash -n "$script"; done
+      - name: Check formatting, docs and scripts
+        if: matrix.platform == 'macOS'
+        run: ./scripts/check.sh
       - name: Test macOS
         if: matrix.platform == 'macOS'
         run: |
           xcodebuild test -project GPhotosSync.xcodeproj -scheme GPhotosSyncMac \
-            -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO
+            -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
       - name: Test iOS
         if: matrix.platform == 'iOS'
         run: |
@@ -46,4 +50,5 @@ jobs:
           xcodebuild test -project GPhotosSync.xcodeproj -scheme GPhotosSync \
             -destination "platform=iOS Simulator,id=$udid" -only-testing:GPhotosKitTestsIOS \
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
             GPHOTOS_TEST_SWIFT_FLAGS=-DGPHOTOS_HOSTED_IOS_TESTS

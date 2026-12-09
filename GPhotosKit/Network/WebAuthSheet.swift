@@ -116,7 +116,11 @@ public struct WebAuthSheet: View {
       }
       .scrollBounceBehavior(.basedOnSize)
       .scrollDisabled(method == .google)
-      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { containerHeight = $0 }
+      .onGeometryChange(for: CGFloat.self) {
+        $0.size.height
+      } action: {
+        containerHeight = $0
+      }
       .presentationDetents([.large])
       .presentationDragIndicator(.hidden)
       .interactiveDismissDisabled(isConnecting)
@@ -147,7 +151,11 @@ public struct WebAuthSheet: View {
       // A presented Mac sheet keeps its first size, so it is resized to each method's
       // natural height rather than reserving the tallest one up front.
       .fixedSize(horizontal: false, vertical: true)
-      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sheetHeight = $0 }
+      .onGeometryChange(for: CGFloat.self) {
+        $0.size.height
+      } action: {
+        sheetHeight = $0
+      }
       .background(SheetHeightMatcher(height: sheetHeight, animated: !reduceMotion))
       .frame(maxHeight: .infinity, alignment: .top)
       .presentationSizing(.fitted)
@@ -325,7 +333,6 @@ public struct WebAuthSheet: View {
       .disabled(isConnecting)
     }
   }
-
 
   // MARK: Paste a token
 

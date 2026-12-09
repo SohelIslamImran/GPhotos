@@ -160,12 +160,12 @@ public struct ShareStagingView: View {
           if model.isFinished {
             ToolbarItem(placement: .confirmationAction) {
               Button("Done", systemImage: "checkmark", action: complete)
-                .buttonStyle(.glassProminent)
+              .buttonStyle(.glassProminent)
             }
           } else {
             ToolbarItem(placement: .cancellationAction) {
               Button("Cancel", systemImage: "xmark", action: cancelShare)
-                .disabled(model.isProcessing)
+              .disabled(model.isProcessing)
             }
             ToolbarItem(placement: .confirmationAction) {
               uploadButton

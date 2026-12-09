@@ -744,13 +744,11 @@ struct CloudLibraryLifecycleTests {
     let spotlight = FakeSpotlight()
     let finish = OneShotSignal()
     spotlight.finishIndexing.withLock { $0 = finish }
-    let indexer = SiriSpotlightIndexer(store: index, backend: spotlight.backend)
+    let defaultsSuite = "CloudLibraryLifecycleTests.\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: defaultsSuite)?.removePersistentDomain(forName: defaultsSuite) }
+    let indexer = SiriSpotlightIndexer(store: index, backend: spotlight.backend, defaultsSuite: defaultsSuite)
     let snapshot = UnifiedLibraryModel.IndexSnapshot(
       entries: [.cloud(0)], device: [], cloud: [summary], folder: [], cloudLibrary: nil)
-    let defaultsKey = "SiriIndexedAccount"
-    let previousAccount = UserDefaults.standard.string(forKey: defaultsKey)
-    UserDefaults.standard.removeObject(forKey: defaultsKey)
-    defer { if let previousAccount { UserDefaults.standard.set(previousAccount, forKey: defaultsKey) } }
 
     let pass = Task { await indexer.sync(snapshot) }
     await spotlight.indexing.wait()
