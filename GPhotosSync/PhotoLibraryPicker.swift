@@ -160,7 +160,8 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
     /// A single safe path component: no separators, control characters, or dot names.
     nonisolated static func filename(suggested: String?, fallback: URL, type: UTType) -> String {
       let ext = type.preferredFilenameExtension ?? fallback.pathExtension
-      let base = (suggested ?? fallback.deletingPathExtension().lastPathComponent)
+      let base =
+        (suggested ?? fallback.deletingPathExtension().lastPathComponent)
         .components(separatedBy: "/").last?
         .unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
         .map(String.init).joined()

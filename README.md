@@ -206,38 +206,9 @@ xcodebuild test -project GPhotosSync.xcodeproj -scheme GPhotosSync \
   -only-testing:GPhotosKitTestsIOS CODE_SIGNING_ALLOWED=NO
 ```
 
-Generate the project after changing `project.yml` or adding source files. See [AGENTS.md](AGENTS.md) for repository conventions and data safety rules.
+Generate the project after changing `project.yml` or adding source files. See [scripts/check.sh](scripts/check.sh) for the executable checks.
 
 GitHub Actions tests both platforms. When release signing is configured, each merge to `main` that changes the app publishes the next version, and a version tag such as `v1.2.0` on `main` publishes that version. See the [release setup](docs/releases.md) for signing, versioning and the optional TestFlight job.
-
-## Architecture
-
-See [the library implementation and roadmap](docs/library-client-plan.md) for current
-capabilities, the mobile protocol and remaining work.
-
-| Module | Responsibility |
-|---|---|
-| `GPhotosKit/Protocol` | Protobuf encoding for the Google Photos mobile API |
-| `GPhotosKit/Network` | Google sign-in, token refresh and token binding, mobile API client |
-| `GPhotosKit/Upload` | Sync engine, upload worker pool (chunked, resumable, throttled progress), idle-time copies to other accounts |
-| `GPhotosKit/Storage` | Transfer manifest (source of truth for uploads and deletions), cleanup planner, keychain |
-| `GPhotosKit/Scanner` | Photos export, Live Photos, album mirroring, folder scanning (shared by both apps) |
-| `GPhotosKit/Library` | Shared layer-rendered grid, thumbnail pipeline, viewer and Collections |
-| `GPhotosKit/Library/Unified` | Merged device, folder and cloud timeline; iPhone launch snapshot |
-| `GPhotosKit/Library/Remote` | Per-account SQLite mirror, full/delta sync, cloud media and thumbnail cache |
-| `GPhotosKit/Library/Intelligence` | Local Vision analysis, SQLite FTS5 search, people, memories and similarity |
-| `GPhotosKit/Library/Siri` | App Intents entities and intents on Siri's photos schemas, Spotlight semantic indexing, onscreen awareness |
-| `GPhotosKit/Library/Folders` | Security-scoped folder browsing, file thumbnails and viewer |
-| `GPhotosKit/AppGroup` | Settings and the shared queue used by the share extensions |
-| `GPhotosKit/Notifications` | Local notifications shared by both apps |
-| `GPhotosKit/UI` | SwiftUI components shared by both apps, thumbnails, Live Activity attributes |
-| `GPhotosKit/Widgets` | What the widgets show: the app's `WidgetPublisher`, the shared snapshot and widget views |
-| `GPhotosSync` / `GPhotosSyncMac` | iPhone and Mac apps |
-| `ShareExtension` / `MacShareExtension` | Share extensions |
-| `PhotosUploadExtension` | iOS 27 scheduled photo uploads with a background URLSession and upload ledger |
-| `BackupWidgets` | iPhone widgets and the Live Activity (Lock Screen and Dynamic Island) |
-| `MacWidgets` | Mac desktop widgets |
-| `Widgets` | The Memories, People and Backup widgets, built into both widget extensions |
 
 ## Sign-in
 

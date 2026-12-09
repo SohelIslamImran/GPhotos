@@ -274,7 +274,9 @@ struct SiriLibraryTests {
       indexPeople: { _ in indexedPeopleCalls.withLock { $0 += 1 } },
       deleteAllPeople: {}
     )
-    let indexer = SiriSpotlightIndexer(store: store, backend: backend)
+    let defaultsSuite = "SiriLibraryTests.\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: defaultsSuite)?.removePersistentDomain(forName: defaultsSuite) }
+    let indexer = SiriSpotlightIndexer(store: store, backend: backend, defaultsSuite: defaultsSuite)
 
     let device = DeviceItemInfo(
       localIdentifier: "D1", date: date(2025, 1, 2), width: 4, height: 3, isVideo: false, isFavorite: false)
@@ -515,8 +517,10 @@ struct SiriLibraryTests {
       deletePhotos: { _ in },
       indexPeople: { _ in },
       deleteAllPeople: {})
+    let defaultsSuite = "SiriLibraryTests.\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: defaultsSuite)?.removePersistentDomain(forName: defaultsSuite) }
     let indexer = SiriSpotlightIndexer(
-      store: store, backend: backend,
+      store: store, backend: backend, defaultsSuite: defaultsSuite,
       onAccountChanged: { email in
         accountCallbackEmail.withLock { $0 = email }
         callbackFired.withLock { $0 = true }
@@ -551,16 +555,7 @@ struct SiriLibraryTests {
     // Account change prunes cloud entries from LibraryIndexStore and fires callback.
     try await store.save(ItemMetadata(id: "g:M1", date: date(2025, 6, 1), words: ["Rome"]), analysis: nil)
     try await store.save(ItemMetadata(id: "DEV1", date: date(2025, 6, 1), words: ["Home"]), analysis: nil)
-    let defaultsKey = "SiriIndexedAccount"
-    let previousAccount = UserDefaults.standard.string(forKey: defaultsKey)
-    UserDefaults.standard.set("siri@example.com", forKey: defaultsKey)
-    defer {
-      if let previousAccount {
-        UserDefaults.standard.set(previousAccount, forKey: defaultsKey)
-      } else {
-        UserDefaults.standard.removeObject(forKey: defaultsKey)
-      }
-    }
+    UserDefaults(suiteName: defaultsSuite)?.set("siri@example.com", forKey: "SiriIndexedAccount")
     await indexer.browsedAccountChanged(to: nil)
     #expect(callbackFired.withLock { $0 } == true)
     #expect(accountCallbackEmail.withLock { $0 } == nil)

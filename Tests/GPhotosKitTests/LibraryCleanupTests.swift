@@ -72,8 +72,10 @@ struct LibraryCleanupTests {
     protectsFavorites: Bool = true,
     bytesNeeded: Int64? = nil
   ) -> [String] {
-    planned(records, facts, bursts: bursts, protectedAlbums: protectedAlbums, protectsFavorites: protectsFavorites, bytesNeeded: bytesNeeded)
-      .compactMap(\.assetLocalIdentifier)
+    planned(
+      records, facts, bursts: bursts, protectedAlbums: protectedAlbums, protectsFavorites: protectsFavorites, bytesNeeded: bytesNeeded
+    )
+    .compactMap(\.assetLocalIdentifier)
   }
 
   private func planned(

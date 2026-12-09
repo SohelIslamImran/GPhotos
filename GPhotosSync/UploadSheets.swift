@@ -52,7 +52,11 @@ struct UploadSourceSheet: View {
         }
       }
       .padding(20)
-      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+      .onGeometryChange(for: CGFloat.self) {
+        $0.size.height
+      } action: {
+        contentHeight = $0
+      }
     }
     .scrollBounceBehavior(.basedOnSize)
     .presentationDetents(contentHeight > 0 ? [.height(contentHeight), .large] : [.medium, .large])
@@ -218,7 +222,11 @@ struct ConfirmUploadSheet: View {
         .disabled(isSending || batch.isPreparing || remaining.isEmpty)
       }
       .padding(20)
-      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+      .onGeometryChange(for: CGFloat.self) {
+        $0.size.height
+      } action: {
+        contentHeight = $0
+      }
     }
     .scrollBounceBehavior(.basedOnSize)
     .presentationDetents(contentHeight > 0 ? [.height(contentHeight), .large] : [.medium, .large])
